@@ -79,3 +79,20 @@ t("checking a ✋ setting takes LifeHQ's value; unchecking a recommended one kee
   const flip = applySettingSelection(user, theirs, changes, (c) => !c.recommended);
   assert.deepEqual(flip, { folder: "Media", cover: "Files/Covers" });
 });
+t("a settings file that is a list (community-plugins.json) stays a list, keeping the customer's own plugins", () => {
+  const base = ["dataview", "calendar"], user = ["dataview", "calendar", "my-own-plugin"], theirs = ["dataview", "calendar", "lifehq-updater"];
+  const merged = merge3(base, user, theirs);
+  assert.deepEqual(merged, ["dataview", "calendar", "my-own-plugin", "lifehq-updater"]);
+  const changes = describeSettings(base, theirs, user, merged, () => undefined);
+  assert.deepEqual(applySettingSelection(user, theirs, changes, (c) => c.recommended), merged);
+  assert.deepEqual(applySettingSelection(user, theirs, changes, () => false), user);
+  // LifeHQ dropping a plugin from the list only drops that one.
+  const dropped = describeSettings(["a", "old"], ["a"], ["a", "old", "mine"], merge3(["a", "old"], ["a", "old", "mine"], ["a"]), () => undefined);
+  assert.deepEqual(applySettingSelection(["a", "old", "mine"], ["a"], dropped, () => true), ["a", "mine"]);
+});
+t("a whole-file value LifeHQ replaces outright (not a simple list) is replaced, and null values stay null", () => {
+  const changes = describeSettings({ a: 1 }, ["x"], { a: 2 }, ["x"], () => undefined);
+  assert.deepEqual(applySettingSelection({ a: 2 }, ["x"], changes, () => true), ["x"]);
+  const n = describeSettings({ k: 1 }, { k: null }, { k: 1 }, { k: null }, () => undefined);
+  assert.deepEqual(applySettingSelection({ k: 1 }, { k: null }, n, () => true), { k: null });
+});

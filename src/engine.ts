@@ -215,19 +215,25 @@ function setAt(o: Record<string, unknown>, path: string[], v: unknown) {
  *  Simple lists (like enabled plugins or callout names) get LifeHQ's additions/removals while
  *  keeping the customer's own entries; anything else takes LifeHQ's value as a whole. */
 export function applySettingSelection(user: unknown, theirs: unknown, changes: SettingChange[], selected: (c: SettingChange) => boolean): unknown {
-  const out = (isObj(user) ? JSON.parse(JSON.stringify(user)) : {}) as Record<string, unknown>;
+  const clone = (v: unknown) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)));
+  // A settings file can itself be a list (community-plugins.json): its one change has an empty path and
+  // applies to the whole file. Never turn such a file into an object.
+  let out: unknown = clone(user);
   for (const c of changes) {
     if (!selected(c)) continue;
     const lists = (c.added || c.removed) && !c.reordered && [...(c.added ?? []), ...(c.removed ?? [])].every((x) => typeof x !== "object" || x === null);
-    const cur = getAt(out, c.path);
+    const cur = c.path.length ? getAt(out, c.path) : out;
+    let next: unknown;
     if (lists && Array.isArray(cur)) {
-      const next = cur.filter((x) => !(c.removed ?? []).some((y) => deepEq(x, y)));
-      for (const x of c.added ?? []) if (!next.some((y) => deepEq(x, y))) next.push(x);
-      setAt(out, c.path, next);
+      const kept = cur.filter((x) => !(c.removed ?? []).some((y) => deepEq(x, y)));
+      for (const x of c.added ?? []) if (!kept.some((y) => deepEq(x, y))) kept.push(x);
+      next = kept;
     } else {
-      setAt(out, c.path, JSON.parse(JSON.stringify(getAt(theirs, c.path) ?? null)) ?? undefined);
-      if (getAt(theirs, c.path) === undefined) setAt(out, c.path, undefined);
+      next = clone(c.path.length ? getAt(theirs, c.path) : theirs);
     }
+    if (!c.path.length) { out = next; continue; }
+    if (!isObj(out)) out = {};
+    setAt(out as Record<string, unknown>, c.path, next); // undefined = LifeHQ removed the setting
   }
   return out;
 }

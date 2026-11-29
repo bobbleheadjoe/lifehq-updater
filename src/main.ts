@@ -8,8 +8,10 @@ interface Data {
   installedVersion: string | null; pendingReport: string | null; token: string | null; email: string | null; lastCheck: number;
   /** Plugins that must be switched on after the reload that finishes an update (checked, then cleared). */
   pendingEnable?: string[] | null;
+  /** True once this vault has been checked for plugins an earlier updater switched off by mistake (0.1.3 and older). */
+  repairChecked?: boolean;
 }
-const DEFAULTS: Data = { installedVersion: null, pendingReport: null, token: null, email: null, lastCheck: 0, pendingEnable: null };
+const DEFAULTS: Data = { installedVersion: null, pendingReport: null, token: null, email: null, lastCheck: 0, pendingEnable: null, repairChecked: false };
 
 /** The parts of Obsidian's (undocumented) plugin manager the updater uses. */
 interface PluginManager {
@@ -57,11 +59,13 @@ export default class LifeHQUpdater extends Plugin {
       if (this.data.token && Date.now() - this.data.lastCheck > 24 * 3600 * 1000) this.checkForUpdates(false);
       const report = this.data.pendingReport;
       await this.restorePlugins(report);
-      if (!report) return;
-      this.data.pendingReport = null;
-      await this.saveData(this.data);
-      const f = this.app.vault.getAbstractFileByPath(report);
-      if (f instanceof TFile) this.app.workspace.getLeaf(true).openFile(f);
+      if (report) {
+        this.data.pendingReport = null;
+        await this.saveData(this.data);
+        const f = this.app.vault.getAbstractFileByPath(report);
+        if (f instanceof TFile) await this.app.workspace.getLeaf(true).openFile(f);
+      }
+      await this.offerPluginRepair();
     });
   }
 
@@ -233,14 +237,12 @@ export default class LifeHQUpdater extends Plugin {
 
     const turnedOn: string[] = [];
     const failed: string[] = [];
-    for (const id of want) {
+    // Installed plugins that should be on but aren't running (not installed: nothing to switch on).
+    const notRunning = want.filter((id) => pm.manifests[id] && !(pm.enabledPlugins.has(id) && pm.plugins[id]));
+    await this.enablePlugins(pm, notRunning.filter((id) => !pm.enabledPlugins.has(id)));
+    for (const id of notRunning) {
       const m = pm.manifests[id];
-      if (!m) continue; // not installed: nothing to switch on
-      if (pm.enabledPlugins.has(id) && pm.plugins[id]) continue;
       const name = m.name ?? id;
-      if (!pm.enabledPlugins.has(id)) {
-        try { await pm.enablePluginAndSave(id); } catch (e) { console.error(`LifeHQ Updater: couldn't turn on ${id}`, e); }
-      }
       // On only counts when Obsidian has it switched on AND running: a plugin that crashes while starting can
       // stay in Obsidian's list of loaded plugins without being switched on.
       if (pm.enabledPlugins.has(id) && pm.plugins[id]) { turnedOn.push(name); continue; }
@@ -259,6 +261,56 @@ export default class LifeHQUpdater extends Plugin {
     }
     if (failed.length) new Notice(`LifeHQ Updater: ${failed.length} plugin${failed.length === 1 ? "" : "s"} couldn't start. See the update report.`, 10000);
     else new Notice(`LifeHQ Updater: switched ${turnedOn.length} plugin${turnedOn.length === 1 ? "" : "s"} back on.`);
+  }
+
+  /** Switch these plugins on (each failure is logged; callers check what's running afterwards). */
+  async enablePlugins(pm: PluginManager, ids: string[]): Promise<void> {
+    for (const id of ids) {
+      try { await pm.enablePluginAndSave(id); } catch (e) { console.error(`LifeHQ Updater: couldn't turn on ${id}`, e); }
+    }
+  }
+
+  /** The newest "Backup before update.zip" under LifeHQ Updates/, or null if there isn't one. */
+  async latestBackup(): Promise<string | null> {
+    const a = this.app.vault.adapter, root = "LifeHQ Updates";
+    if (!(await a.exists(root))) return null;
+    let best: { path: string; time: number } | null = null;
+    for (const dir of (await a.list(root)).folders) {
+      const path = normalizePath(`${dir}/Backup before update.zip`);
+      if (!(await a.exists(path))) continue;
+      const time = (await a.stat(path))?.mtime ?? 0;
+      if (!best || time > best.time) best = { path, time };
+    }
+    return best?.path ?? null;
+  }
+
+  /**
+   * Updater 0.1.3 and older wrote the enabled-plugins list wrong when a vault had plugins of its own, which switched
+   * off nearly every plugin. Once per vault, offer to switch back on the plugins that were on before the latest
+   * update (its backup has the old list) and are installed but off now.
+   */
+  async offerPluginRepair(): Promise<void> {
+    if (this.data.repairChecked) return;
+    this.data.repairChecked = true;
+    await this.saveData(this.data);
+    const pm = (this.app as unknown as { plugins?: PluginManager }).plugins;
+    const path = await this.latestBackup();
+    if (!pm || !path) return;
+    let before: string[] = [];
+    try {
+      const list = unzipSync(new Uint8Array(await this.app.vault.adapter.readBinary(path)))[".obsidian/community-plugins.json"];
+      if (!list) return;
+      before = asIds(JSON.parse(text(list)));
+    } catch { return; }
+    // Plus plugins the update itself meant to switch on: new in LifeHQ's newest list (Advanced Canvas, for 2.0 owners).
+    let lifehq: string[] = [];
+    try {
+      const h = await this.bundledHistory();
+      const blob = h?.blobs[h.versions[h.versions.length - 1]?.files[".obsidian/community-plugins.json"] ?? ""];
+      if (blob) lifehq = asIds(JSON.parse(blob));
+    } catch { /* no history: the old list is enough */ }
+    const off = [...new Set([...before, ...lifehq])].filter((id) => id !== this.manifest.id && pm.manifests[id] && !pm.enabledPlugins.has(id));
+    if (off.length) new RepairModal(this.app, this, pm, off).open();
   }
 
   /** Apply the customer's checklist. Records what happened on each action/setting for the report. */
@@ -325,14 +377,23 @@ export default class LifeHQUpdater extends Plugin {
     const running = [...((this.app as unknown as { plugins?: PluginManager }).plugins?.enabledPlugins ?? [])];
     const onNow = [...new Set([...saved, ...running])];
     const pending = writes.find((w) => w[0] === cp);
-    const planned = pending ? asIds(JSON.parse(text(pending[1]))) : null;
-    const turnedOffByLifeHQ = new Set(planned ? saved.filter((id) => !planned.includes(id)) : []);
+    // Only plugins LifeHQ itself added to or dropped from its list (and the customer left checked) change.
+    // Never infer "off" from what's missing in a written list: a broken list must not switch everything off.
+    const listChanges = (plan.actions.find((x) => x.path === cp)?.settings ?? []).filter((c) => c.applied);
+    const turnedOffByLifeHQ = new Set(listChanges.flatMap((c) => asIds(c.removed)));
+    const addedByLifeHQ = listChanges.flatMap((c) => asIds(c.added));
+    if (!listChanges.length && pending) { // the list was written whole (a new file, or no setting breakdown)
+      let planned: unknown = null;
+      try { planned = JSON.parse(text(pending[1])); } catch { /* not JSON: ignore it */ }
+      addedByLifeHQ.push(...asIds(planned));
+    }
     const reinstall = plan.actions.filter((x) => x.kind === "plugin-removed" && x.selected).map((x) => x.path.split("/")[2]);
-    const mustBeOn = [...new Set([...(planned ?? onNow), ...onNow.filter((id) => !turnedOffByLifeHQ.has(id)), ...reinstall])];
+    const mustBeOn = [...new Set([...onNow.filter((id) => !turnedOffByLifeHQ.has(id)), ...addedByLifeHQ, ...reinstall])];
     const listBytes = bytes(JSON.stringify(mustBeOn, null, 2));
     if (pending) pending[1] = listBytes;
     else if (!deepEq(mustBeOn, saved)) writes.push([cp, listBytes]);
     this.data.pendingEnable = mustBeOn.filter((id) => id !== this.manifest.id);
+    this.data.repairChecked = true; // this version writes the list correctly: nothing to repair afterwards
 
     // 3. Apply: moves first (so renamed files land before new content is written), then writes.
     for (const [from, to] of moves) await this.move(from, to);
@@ -474,6 +535,41 @@ class SignInModal extends Modal {
   onClose() { this.contentEl.empty(); }
 }
 
+/** Offered once, after an older updater may have switched plugins off by mistake. */
+class RepairModal extends Modal {
+  constructor(app: App, private plugin: LifeHQUpdater, private pm: PluginManager, private ids: string[]) { super(app); }
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.addClass("lifehq-updater");
+    const n = this.ids.length;
+    contentEl.createEl("h2", { text: "Turn your plugins back on?" });
+    contentEl.createEl("p", { text: `${n === 1 ? "This plugin should be" : `These ${n} plugins should be`} on after your last LifeHQ update, but ${n === 1 ? "it's" : "they're"} off. An earlier version of the LifeHQ Updater could switch plugins off by mistake. Untick any you switched off yourself.` });
+    const list = contentEl.createEl("ul", { cls: "lifehq-repair-list" });
+    const boxes = this.ids.map((id) => {
+      const label = list.createEl("li").createEl("label");
+      const box = label.createEl("input", { type: "checkbox" });
+      box.checked = true;
+      label.appendText(` ${this.pm.manifests[id]?.name ?? id}`);
+      return { id, box };
+    });
+    contentEl.createEl("p", { cls: "setting-item-description", text: "If a sidebar tab such as Local Graph went missing, open it again from the command palette (Graph view: Open local graph) and drag it back where you want it." });
+    const row = contentEl.createDiv({ cls: "modal-button-container" });
+    row.createEl("button", { text: "Leave them off" }).onclick = () => this.close();
+    const go = row.createEl("button", { text: "Turn them back on", cls: "mod-cta" });
+    go.onclick = async () => {
+      go.disabled = true;
+      const pick = boxes.filter((b) => b.box.checked).map((b) => b.id);
+      await this.plugin.enablePlugins(this.pm, pick);
+      const on = pick.filter((id) => this.pm.enabledPlugins.has(id) && this.pm.plugins[id]).length;
+      new Notice(on === pick.length
+        ? `Switched ${on} plugin${on === 1 ? "" : "s"} back on.`
+        : `Switched ${on} of ${pick.length} plugins back on. The rest couldn't start: see Settings → Community plugins.`, 8000);
+      this.close();
+    };
+  }
+  onClose() { this.contentEl.empty(); }
+}
+
 class UpdaterSettingTab extends PluginSettingTab {
   constructor(app: App, private plugin: LifeHQUpdater) { super(app, plugin); }
   display() {
@@ -492,25 +588,11 @@ class UpdaterSettingTab extends PluginSettingTab {
       f.createEl("code", { text: "LifeHQ Updates/LifeHQ <version>/Backup before update.zip" });
       f.appendText(" at the top level of your vault, next to that update's report. Unzip it to get a file back.");
     }));
-    void this.latestBackup().then((path) => {
+    void this.plugin.latestBackup().then((path) => {
       if (!path || !backups.descEl.isConnected) return;
       backups.descEl.createDiv({ cls: "lifehq-updater-backup-path", text: `Latest backup: ${path}` });
       backups.addButton((b) => b.setButtonText("Show in vault").onClick(() => this.reveal(path)));
     });
-  }
-
-  /** The newest "Backup before update.zip" under LifeHQ Updates/, or null if there isn't one. */
-  async latestBackup(): Promise<string | null> {
-    const a = this.app.vault.adapter, root = "LifeHQ Updates";
-    if (!(await a.exists(root))) return null;
-    let best: { path: string; time: number } | null = null;
-    for (const dir of (await a.list(root)).folders) {
-      const path = normalizePath(`${dir}/Backup before update.zip`);
-      if (!(await a.exists(path))) continue;
-      const time = (await a.stat(path))?.mtime ?? 0;
-      if (!best || time > best.time) best = { path, time };
-    }
-    return best?.path ?? null;
   }
 
   /** Show the backup's folder in the file explorer (zips can be hidden there, so reveal the folder). */
