@@ -10,8 +10,14 @@ interface Data {
   pendingEnable?: string[] | null;
   /** True once this vault has been checked for plugins an earlier updater switched off by mistake (0.1.3 and older). */
   repairChecked?: boolean;
+  /** The customer's recent files from just before an update, put back after the reload (checked, then cleared). */
+  pendingRecent?: string[] | null;
 }
-const DEFAULTS: Data = { installedVersion: null, pendingReport: null, token: null, email: null, lastCheck: 0, pendingEnable: null, repairChecked: false };
+const DEFAULTS: Data = { installedVersion: null, pendingReport: null, token: null, email: null, lastCheck: 0, pendingEnable: null, repairChecked: false, pendingRecent: null };
+
+/** Obsidian's (undocumented) recent-files list: what Quick Switcher and "recent files" show. */
+interface RecentFileTracker { lastOpenFiles?: string[]; load?(files: string[]): void; }
+const recentTracker = (app: App) => (app.workspace as unknown as { recentFileTracker?: RecentFileTracker }).recentFileTracker;
 
 /** The parts of Obsidian's (undocumented) plugin manager the updater uses. */
 interface PluginManager {
@@ -47,6 +53,7 @@ export default class LifeHQUpdater extends Plugin {
 
   async onload() {
     this.data = Object.assign({}, DEFAULTS, await this.loadData());
+    this.interceptRecentFiles();
     this.addCommand({ id: "check-for-updates", name: "Check for LifeHQ updates", callback: () => this.checkForUpdates(true) });
     this.addCommand({ id: "sign-out", name: "Sign out of LifeHQ updates", callback: () => this.signOut() });
     this.addSettingTab(new UpdaterSettingTab(this.app, this));
@@ -59,6 +66,7 @@ export default class LifeHQUpdater extends Plugin {
       if (this.data.token && Date.now() - this.data.lastCheck > 24 * 3600 * 1000) this.checkForUpdates(false);
       const report = this.data.pendingReport;
       await this.restorePlugins(report);
+      await this.restoreRecentFiles();
       if (report) {
         this.data.pendingReport = null;
         await this.saveData(this.data);
@@ -265,9 +273,49 @@ export default class LifeHQUpdater extends Plugin {
 
   /** Switch these plugins on (each failure is logged; callers check what's running afterwards). */
   async enablePlugins(pm: PluginManager, ids: string[]): Promise<void> {
-    for (const id of ids) {
+    const start = async (id: string) => {
       try { await pm.enablePluginAndSave(id); } catch (e) { console.error(`LifeHQ Updater: couldn't turn on ${id}`, e); }
-    }
+    };
+    for (const id of ids) await start(id);
+    // A plugin can fail to start while others (or BRAT) are still starting up: give those one more try.
+    const retry = ids.filter((id) => !(pm.enabledPlugins.has(id) && pm.plugins[id]));
+    if (!retry.length) return;
+    await sleep(1500);
+    for (const id of retry) await start(id);
+  }
+
+  /**
+   * Obsidian adds every file and folder an update creates (the report, the backup, new dashboards, the Media folder…)
+   * to the top of the recent-files list, which pushes the customer's own recent notes out of Quick Switcher. Put back
+   * the list from just before the update; the update report, opened next, goes on top of it.
+   */
+  async restoreRecentFiles(): Promise<void> {
+    const want = this.data.pendingRecent;
+    if (!want) return;
+    this.data.pendingRecent = null;
+    await this.saveData(this.data);
+    if (this.recentRestored) return; // already swapped in while Obsidian loaded its layout
+    const t = recentTracker(this.app);
+    if (!t || typeof t.load !== "function") return;
+    t.load([...want]);
+    this.app.workspace.requestSaveLayout();
+  }
+
+  recentRestored = false;
+  /** First start after an update: when Obsidian loads its saved recent files, give it the list from before the update,
+   *  so everything that happens next (the active note, Homepage, …) works exactly as on a normal start. */
+  interceptRecentFiles() {
+    const want = this.data.pendingRecent;
+    const t = recentTracker(this.app);
+    if (!want || !t || typeof t.load !== "function") return;
+    const original = t.load;
+    t.load = (files: string[]) => {
+      t.load = original;
+      try {
+        original.call(t, [...want]); // exactly as before, entries Obsidian kept for missing files included
+        this.recentRestored = true;
+      } catch { original.call(t, files); }
+    };
   }
 
   /** The newest "Backup before update.zip" under LifeHQ Updates/, or null if there isn't one. */
@@ -316,6 +364,8 @@ export default class LifeHQUpdater extends Plugin {
   /** Apply the customer's checklist. Records what happened on each action/setting for the report. */
   async applyPlan(plan: Plan, selection: Selection = new Map()): Promise<string> {
     const dir = `LifeHQ Updates/LifeHQ ${plan.to}`;
+    // The customer's recent files, before this update writes anything (the backup zip included).
+    const recentBefore = [...(recentTracker(this.app)?.lastOpenFiles ?? [])].filter((p): p is string => typeof p === "string");
     const a = this.app.vault.adapter;
     const pick = (id: string, rec: boolean) => selection.has(id) ? selection.get(id)! : rec;
 
@@ -394,6 +444,24 @@ export default class LifeHQUpdater extends Plugin {
     else if (!deepEq(mustBeOn, saved)) writes.push([cp, listBytes]);
     this.data.pendingEnable = mustBeOn.filter((id) => id !== this.manifest.id);
     this.data.repairChecked = true; // this version writes the list correctly: nothing to repair afterwards
+
+    // Remember the customer's recent files (following any files this update moves), to put back after the reload.
+    if (recentTracker(this.app)) {
+      const movedTo = new Map(moves.map(([from, to]) => [this.vp(from), normalizePath(to)]));
+      this.data.pendingRecent = recentBefore.map((p) => movedTo.get(p) ?? p);
+    }
+
+    // Templater 2.16+ keeps "Trigger Templater on new file creation" on each device instead of in data.json, and switches
+    // it off when it finds the old setting. LifeHQ's daily notes need it, so carry the customer's own choice across.
+    const tp = ".obsidian/plugins/templater-obsidian/data.json";
+    try {
+      const was = (await a.exists(this.vp(tp))) ? JSON.parse(await a.read(this.vp(tp))) : null;
+      const key = "templater-local-settings";
+      const local = (this.app.loadLocalStorage(key) ?? {}) as Record<string, unknown>;
+      if (was?.trigger_on_file_creation === true && local.trigger_on_file_creation === undefined) {
+        this.app.saveLocalStorage(key, { ...local, trigger_on_file_creation: true });
+      }
+    } catch { /* unreadable settings: leave Templater to its defaults */ }
 
     // 3. Apply: moves first (so renamed files land before new content is written), then writes.
     for (const [from, to] of moves) await this.move(from, to);
@@ -747,7 +815,9 @@ class DoneModal extends Modal {
     this.contentEl.createEl("h2", { text: "LifeHQ is updated" });
     this.contentEl.createEl("p", { text: "Reload Obsidian to finish. Your update report opens right after." });
     const row = this.contentEl.createDiv({ cls: "modal-button-container" });
-    row.createEl("button", { text: "Reload now", cls: "mod-cta" }).addEventListener("click", () => {
+    row.createEl("button", { text: "Reload now", cls: "mod-cta" }).addEventListener("click", async () => {
+      // "app:reload" doesn't save the layout first, so save open tabs and sidebars now.
+      try { this.app.workspace.requestSaveLayout(); await this.app.workspace.requestSaveLayout.run(); } catch { /* reload anyway */ }
       (this.app as unknown as { commands: { executeCommandById(id: string): void } }).commands.executeCommandById("app:reload");
     });
   }
